@@ -9,17 +9,38 @@
 import { EBSSnapshotMigrator, type ProgressInfo } from "./lib/migrator";
 
 async function migrateSnapshots(): Promise<void> {
+  // Set up global error handlers for better diagnostics
+  process.on('unhandledRejection', (reason: any, promise: Promise<any>) => {
+    console.error('\n❌ UNHANDLED PROMISE REJECTION:');
+    console.error('Reason:', reason);
+    console.error('Promise:', promise);
+    if (reason?.stack) {
+      console.error('Stack:', reason.stack);
+    }
+    process.exit(1);
+  });
+
+  process.on('uncaughtException', (error: Error) => {
+    console.error('\n❌ UNCAUGHT EXCEPTION:');
+    console.error('Error:', error.message);
+    console.error('Stack:', error.stack);
+    process.exit(1);
+  });
+
   console.log(`
 ╔════════════════════════════════════════════════════════╗
 ║        AWS EBS SNAPSHOT MIGRATION SCRIPT               ║
 ╚════════════════════════════════════════════════════════╝
 `);
+  console.log(`Started at: ${new Date().toISOString()}\n`);
 
   // Get configuration from environment variables
   const region = process.env.AWS_REGION || process.env.AWS_DEFAULT_REGION;
   const destinationPath = process.env.DESTINATION_PATH;
-  const concurrency = parseInt(process.env.CONCURRENCY || "5", 10);
+  // Default to serial mode (1) for stability - increase if no rate limit issues
+  const concurrency = parseInt(process.env.CONCURRENCY || "1", 10);
   const skipExisting = process.env.SKIP_EXISTING !== "false";
+  const deleteAfterDownload = process.env.DELETE_AFTER_DOWNLOAD === "true";
 
   // Validate required configuration
   if (!region) {
@@ -114,8 +135,22 @@ async function migrateSnapshots(): Promise<void> {
 
     const startTime = Date.now();
     let lastProgressTime = Date.now();
+    
+    // Track successfully downloaded snapshots for potential deletion
+    const successfullyDownloaded = new Map<string, { sizeGB: number; description?: string }>();
 
     const result = await migrator.migrate((progress: ProgressInfo) => {
+      // Track completed downloads
+      if (progress.status === "completed") {
+        const snapshot = snapshots.find(s => s.SnapshotId === progress.snapshotId);
+        if (snapshot) {
+          successfullyDownloaded.set(progress.snapshotId, {
+            sizeGB: snapshot.VolumeSize || 0,
+            description: snapshot.Description,
+          });
+        }
+      }
+      
       // Update progress periodically (avoid too frequent updates)
       const now = Date.now();
       if (now - lastProgressTime < 1000) return;
@@ -168,13 +203,46 @@ async function migrateSnapshots(): Promise<void> {
     console.log("\n✨ Migration completed successfully!\n");
     console.log(`📁 Snapshots saved to: ${destinationPath}\n`);
 
+    // Handle deletion if requested
+    if (deleteAfterDownload && successfullyDownloaded.size > 0) {
+      console.log("⚠️  DELETE_AFTER_DOWNLOAD is enabled");
+      console.log("⚠️  Deletion is irreversible! Consider using AWS Recycle Bin for recovery.");
+      console.log(`\n📋 Ready to delete ${successfullyDownloaded.size} snapshot(s) from AWS...`);
+      
+      const snapshotsToDelete = Array.from(successfullyDownloaded.keys());
+      const deleteResult = await migrator.deleteSnapshots(snapshotsToDelete, successfullyDownloaded);
+      
+      console.log("");
+      if (deleteResult.deleted.length > 0) {
+        console.log(`✅ Successfully deleted ${deleteResult.deleted.length} snapshot(s)`);
+      }
+      if (deleteResult.failed.length > 0) {
+        console.log(`⚠️  Failed to delete ${deleteResult.failed.length} snapshot(s):`);
+        deleteResult.failed.forEach((failure) => {
+          console.log(`   - ${failure.snapshotId}: ${failure.error}`);
+        });
+      }
+      console.log("");
+    }
+
   } catch (error: any) {
     console.error("\n❌ Migration failed:", error.message);
     console.error("\n💡 Troubleshooting:");
     console.error("  - Check your AWS credentials");
     console.error("  - Verify IAM permissions (ebs:*, ec2:DescribeSnapshots)");
     console.error("  - Ensure destination path is writable");
-    console.error("  - Check network connectivity\n");
+    console.error("  - Check network connectivity");
+    
+    if (error.message.includes("archive tier")) {
+      console.error("  - Archive tier snapshots must be restored first:");
+      console.error("    aws ebs restore-snapshot-tier --snapshot-id <snapshot-id>");
+    }
+    
+    if (error.message.includes("Rate limited")) {
+      console.error("  - AWS rate limit hit - reduce concurrency or wait a moment");
+    }
+    
+    console.error("");
     process.exit(1);
   }
 }

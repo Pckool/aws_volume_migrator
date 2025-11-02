@@ -32,6 +32,24 @@ const AWS_REGIONS: RegionOption[] = [
 ];
 
 async function main(): Promise<void> {
+  // Set up global error handlers for better diagnostics
+  process.on('unhandledRejection', (reason: any, promise: Promise<any>) => {
+    console.error('\n❌ UNHANDLED PROMISE REJECTION:');
+    console.error('Reason:', reason);
+    console.error('Promise:', promise);
+    if (reason?.stack) {
+      console.error('Stack:', reason.stack);
+    }
+    process.exit(1);
+  });
+
+  process.on('uncaughtException', (error: Error) => {
+    console.error('\n❌ UNCAUGHT EXCEPTION:');
+    console.error('Error:', error.message);
+    console.error('Stack:', error.stack);
+    process.exit(1);
+  });
+
   console.clear();
 
   clack.intro("🚀 EBS Snapshot Migration Tool");
@@ -88,11 +106,17 @@ async function main(): Promise<void> {
   }
 
   // Step 4: Select snapshots to download
-  const snapshotOptions = snapshots.map((snapshot) => ({
-    value: snapshot.SnapshotId!,
-    label: `${snapshot.Description || snapshot.SnapshotId} - ${snapshot.VolumeSize}GB (${snapshot.StartTime?.toISOString().split("T")[0]})`,
-    hint: snapshot.SnapshotId,
-  }));
+  const snapshotOptions = snapshots.map((snapshot) => {
+    const storageTier = snapshot.StorageTier || "standard";
+    const tierBadge = storageTier === "archive" ? "❄️ ARCHIVE" : "💾";
+    const date = snapshot.StartTime?.toISOString().split("T")[0] || "unknown";
+    
+    return {
+      value: snapshot.SnapshotId!,
+      label: `${tierBadge} ${snapshot.Description || snapshot.SnapshotId} - ${snapshot.VolumeSize}GB (${date})`,
+      hint: `${snapshot.SnapshotId} | ${storageTier}`,
+    };
+  });
 
   const selectedSnapshotIds = (await clack.multiselect({
     message: "Select snapshots to download (use space to select, enter to confirm)",
@@ -112,10 +136,24 @@ async function main(): Promise<void> {
     (sum, s) => sum + (s.VolumeSize || 0),
     0
   );
+  
+  // Check for archived snapshots
+  const archivedSnapshots = selectedSnapshots.filter(
+    (s) => (s.StorageTier || "standard") === "archive"
+  );
 
   clack.log.success(
     `${selectedSnapshots.length} snapshot(s) selected, Total size: ${totalSizeGB.toFixed(2)} GB`
   );
+  
+  if (archivedSnapshots.length > 0) {
+    clack.log.warning(
+      `⚠️  ${archivedSnapshots.length} archived snapshot(s) detected! These must be restored before download (up to 72 hours).`
+    );
+    clack.log.info(
+      "You may need to restore them first using AWS Console or CLI."
+    );
+  }
 
   // Step 5: Detect available drives
   const drives = detectDrives();
@@ -180,14 +218,15 @@ async function main(): Promise<void> {
 
   // Step 7: Select concurrency
   const concurrency = (await clack.select({
-    message: "Select download concurrency (higher = faster but more network usage)",
+    message: "Select download concurrency (higher = faster but may hit AWS rate limits)",
     options: [
-      { value: 3, label: "Low (3) - Slower but safer" },
-      { value: 5, label: "Medium (5) - Balanced (recommended)" },
-      { value: 8, label: "High (8) - Faster" },
-      { value: 10, label: "Very High (10) - Maximum speed" },
+      { value: 1, label: "Serial (1) - One at a time, safest (recommended for testing)" },
+      { value: 2, label: "Low (2) - Very safe, slower" },
+      { value: 3, label: "Medium (3) - Balanced (default)" },
+      { value: 5, label: "High (5) - Faster, may hit rate limits" },
+      { value: 8, label: "Very High (8) - Maximum speed, high risk of rate limits" },
     ],
-    initialValue: 5,
+    initialValue: 1, // Default to serial mode for stability
   })) as number;
 
   if (clack.isCancel(concurrency)) {
@@ -227,14 +266,81 @@ async function main(): Promise<void> {
       snapshotIds: selectedSnapshotIds,
     });
 
+    // Track successfully downloaded snapshots
+    const successfullyDownloaded = new Map<string, { sizeGB: number; description?: string }>();
+    
     const result = await migrator.migrate((progress: ProgressInfo) => {
       // Progress updates are handled by the migrator's console output
+      if (progress.status === "completed") {
+        const snapshot = selectedSnapshots.find(s => s.SnapshotId === progress.snapshotId);
+        if (snapshot) {
+          successfullyDownloaded.set(progress.snapshotId, {
+            sizeGB: snapshot.VolumeSize || 0,
+            description: snapshot.Description,
+          });
+        }
+      }
     });
 
     console.log("");
 
     if (result.success) {
       clack.outro("✅ Migration completed successfully!");
+      
+      // Prompt for snapshot deletion if any were successfully downloaded
+      if (successfullyDownloaded.size > 0) {
+        console.log("");
+        clack.log.info("Snapshot deletion");
+        clack.log.warning("⚠️  Deletion is irreversible! Consider using AWS Recycle Bin for recovery.");
+        
+        const deletionOptions = Array.from(successfullyDownloaded.entries()).map(([snapshotId, info]) => {
+          const snapshot = selectedSnapshots.find(s => s.SnapshotId === snapshotId);
+          const date = snapshot?.StartTime?.toISOString().split("T")[0] || "unknown";
+          return {
+            value: snapshotId,
+            label: `${snapshotId} - ${info.sizeGB}GB (${date})`,
+            hint: info.description || snapshotId,
+          };
+        });
+
+        const snapshotsToDelete = (await clack.multiselect({
+          message: "Select snapshots to delete from AWS (use space to select, enter to confirm)",
+          options: deletionOptions,
+          required: false,
+        })) as string[];
+
+        if (clack.isCancel(snapshotsToDelete)) {
+          clack.log.info("Deletion cancelled");
+        } else if (snapshotsToDelete.length > 0) {
+          // Confirm deletion
+          const confirmDelete = await clack.confirm({
+            message: `⚠️  Are you sure you want to delete ${snapshotsToDelete.length} snapshot(s) from AWS? This cannot be undone!`,
+            initialValue: false,
+          });
+
+          if (clack.isCancel(confirmDelete) || !confirmDelete) {
+            clack.log.info("Deletion cancelled");
+          } else {
+            console.log("");
+            clack.log.info(`Deleting ${snapshotsToDelete.length} snapshot(s) from AWS...`);
+            
+            const deleteResult = await migrator.deleteSnapshots(snapshotsToDelete, successfullyDownloaded);
+            
+            console.log("");
+            if (deleteResult.deleted.length > 0) {
+              clack.log.success(`✅ Successfully deleted ${deleteResult.deleted.length} snapshot(s)`);
+            }
+            if (deleteResult.failed.length > 0) {
+              clack.log.warning(`⚠️  Failed to delete ${deleteResult.failed.length} snapshot(s)`);
+              deleteResult.failed.forEach((failure) => {
+                console.log(`    - ${failure.snapshotId}: ${failure.error}`);
+              });
+            }
+          }
+        } else {
+          clack.log.info("No snapshots selected for deletion");
+        }
+      }
     } else {
       clack.outro("⚠️  Migration completed with some errors");
       process.exit(1);

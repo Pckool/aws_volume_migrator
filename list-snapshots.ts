@@ -69,8 +69,10 @@ async function listSnapshots(): Promise<void> {
     console.log(`✅ Found ${snapshots.length} snapshot(s)\n`);
     console.log("═".repeat(80) + "\n");
 
-    // Calculate total size
+    // Calculate total size and count storage tiers
     let totalSize = 0;
+    let standardCount = 0;
+    let archiveCount = 0;
 
     // Display snapshots
     snapshots.forEach((snapshot, index) => {
@@ -80,13 +82,21 @@ async function listSnapshots(): Promise<void> {
       const state = snapshot.State || "unknown";
       const created = snapshot.StartTime?.toISOString() || "N/A";
       const progress = snapshot.Progress || "N/A";
+      const storageTier = snapshot.StorageTier || "standard";
+      const tierIcon = storageTier === "archive" ? "❄️ " : "💾 ";
 
       totalSize += size;
+      if (storageTier === "archive") {
+        archiveCount++;
+      } else {
+        standardCount++;
+      }
 
       console.log(`📸 Snapshot ${index + 1}/${snapshots.length}`);
       console.log(`   ID: ${id}`);
       console.log(`   Description: ${description}`);
       console.log(`   Size: ${size} GB`);
+      console.log(`   Storage Tier: ${tierIcon}${storageTier.toUpperCase()}`);
       console.log(`   State: ${state}`);
       console.log(`   Progress: ${progress}`);
       console.log(`   Created: ${created}`);
@@ -105,8 +115,16 @@ async function listSnapshots(): Promise<void> {
     console.log("═".repeat(80));
     console.log(`\n📊 Summary:`);
     console.log(`   Total snapshots: ${snapshots.length}`);
+    console.log(`   💾 Standard tier: ${standardCount}`);
+    console.log(`   ❄️  Archive tier: ${archiveCount}`);
     console.log(`   Total storage: ${totalSize} GB (${(totalSize / 1024).toFixed(2)} TB)`);
-    console.log(`   Estimated cost: ~$${(totalSize * 0.05).toFixed(2)}/month (at $0.05/GB-month)\n`);
+    console.log(`   Estimated cost: ~$${(totalSize * 0.05).toFixed(2)}/month (standard tier pricing)\n`);
+    
+    if (archiveCount > 0) {
+      console.log(`⚠️  Note: ${archiveCount} snapshot(s) in archive tier`);
+      console.log(`   Archive tier snapshots must be restored before download (up to 72 hours)`);
+      console.log(`   Archive tier costs ~$0.0125/GB-month (75% cheaper than standard)\n`);
+    }
 
     console.log("💡 To download these snapshots:");
     console.log("   Interactive: bun start");

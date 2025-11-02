@@ -1,6 +1,7 @@
 import {
   EC2Client,
   DescribeSnapshotsCommand,
+  DeleteSnapshotCommand,
   type Snapshot,
 } from "@aws-sdk/client-ec2";
 import {
@@ -9,7 +10,7 @@ import {
   GetSnapshotBlockCommand,
   type Block,
 } from "@aws-sdk/client-ebs";
-import { existsSync, mkdirSync } from "fs";
+import { existsSync, mkdirSync, statSync } from "fs";
 import { open } from "fs/promises";
 import { join } from "path";
 
@@ -76,10 +77,12 @@ export class EBSSnapshotMigrator {
   private config: Required<MigratorConfig>;
 
   constructor(config: MigratorConfig) {
+    // Default to lower concurrency to avoid AWS rate limits
+    // AWS EBS Direct API has limits on concurrent requests
     this.config = {
       accessKeyId: config.accessKeyId || "",
       secretAccessKey: config.secretAccessKey || "",
-      concurrency: config.concurrency || 5,
+      concurrency: config.concurrency || 3, // Reduced from 5 to 3 for better stability
       skipExisting: config.skipExisting ?? true,
       snapshotIds: config.snapshotIds || [],
       tags: config.tags || {},
@@ -88,6 +91,7 @@ export class EBSSnapshotMigrator {
 
     const clientConfig = {
       region: this.config.region,
+      maxAttempts: 3, // Retry up to 3 times for transient errors
       ...(this.config.accessKeyId &&
         this.config.secretAccessKey && {
           credentials: {
@@ -218,12 +222,22 @@ export class EBSSnapshotMigrator {
     const snapshotId = snapshot.SnapshotId!;
     const description = snapshot.Description || "No description";
     const sizeGb = snapshot.VolumeSize || 0;
+    const storageTier = snapshot.StorageTier || "standard";
     const outputPath = join(this.config.destinationPath, `${snapshotId}.img`);
 
     console.log(`\n[${ index + 1}/${total}] 📥 Processing: ${snapshotId}`);
     console.log(`    Description: ${description}`);
     console.log(`    Size: ${sizeGb} GB`);
     console.log(`    State: ${snapshot.State}`);
+    console.log(`    Storage Tier: ${storageTier === "archive" ? "❄️ ARCHIVE" : "💾 Standard"}`);
+
+    // Check if snapshot is archived
+    if (storageTier === "archive") {
+      console.log(`    ❌ ERROR: Snapshot is in ARCHIVE tier and must be restored first!`);
+      console.log(`    💡 Restore it using: aws ebs restore-snapshot-tier --snapshot-id ${snapshotId}`);
+      console.log(`    ⏱️  Restoration can take up to 72 hours.`);
+      throw new Error(`Snapshot ${snapshotId} is in archive tier and must be restored before download`);
+    }
 
     // Check if already downloaded
     if (this.config.skipExisting && existsSync(outputPath)) {
@@ -262,16 +276,26 @@ export class EBSSnapshotMigrator {
     const totalBytes = blocks.length * BLOCK_SIZE;
 
     console.log(`    💾 Downloading to: ${outputPath}`);
-    console.log(`    ⚡ Concurrency: ${this.config.concurrency} parallel downloads`);
+    console.log(`    ⚡ Concurrency: ${this.config.concurrency} parallel download${this.config.concurrency === 1 ? '' : 's'}`);
+    if (this.config.concurrency === 1) {
+      console.log(`    ℹ️  Serial mode: downloading blocks one at a time (slowest but most stable)`);
+    }
 
     // Download blocks
     const startTime = Date.now();
     let bytesDownloaded = 0;
 
     // Open file for writing
-    const fileHandle = await open(outputPath, "w");
+    let fileHandle;
+    try {
+      fileHandle = await open(outputPath, "w");
+    } catch (error: any) {
+      throw new Error(`Failed to create output file ${outputPath}: ${error.message}`);
+    }
 
     try {
+      console.log(`    🚀 Starting block downloads...`);
+      
       // Download blocks in parallel with concurrency limit
       await this.downloadBlocksWithConcurrency(
         snapshotId,
@@ -280,9 +304,9 @@ export class EBSSnapshotMigrator {
         (currentBlock: number, blockBytes: number) => {
           bytesDownloaded += blockBytes;
           const elapsedSeconds = (Date.now() - startTime) / 1000;
-          const speedMBps = bytesDownloaded / 1024 / 1024 / elapsedSeconds;
+          const speedMBps = elapsedSeconds > 0 ? bytesDownloaded / 1024 / 1024 / elapsedSeconds : 0;
           const remainingBytes = totalBytes - bytesDownloaded;
-          const etaSeconds = remainingBytes / (bytesDownloaded / elapsedSeconds);
+          const etaSeconds = speedMBps > 0 ? remainingBytes / (bytesDownloaded / elapsedSeconds) : 0;
 
           if (onProgress) {
             onProgress({
@@ -299,8 +323,9 @@ export class EBSSnapshotMigrator {
             });
           }
 
-          // Print progress every 100 blocks
-          if (currentBlock % 100 === 0 || currentBlock === blocks.length) {
+          // Print progress every 100 blocks (or every 10 for small snapshots)
+          const progressInterval = blocks.length > 1000 ? 100 : 10;
+          if (currentBlock % progressInterval === 0 || currentBlock === blocks.length) {
             const progress = ((currentBlock / blocks.length) * 100).toFixed(1);
             const downloaded = (bytesDownloaded / 1024 / 1024).toFixed(2);
             const totalMB = (totalBytes / 1024 / 1024).toFixed(2);
@@ -308,7 +333,7 @@ export class EBSSnapshotMigrator {
             const eta = etaSeconds > 60 ? `${(etaSeconds / 60).toFixed(1)}m` : `${etaSeconds.toFixed(0)}s`;
             
             process.stdout.write(
-              `\r    📊 Progress: ${progress}% (${downloaded}/${totalMB} MB) | Speed: ${speed} MB/s | ETA: ${eta}    `
+              `\r    📊 Progress: ${progress}% (${downloaded}/${totalMB} MB) | Speed: ${speed} MB/s | ETA: ${eta} | Block: ${currentBlock}/${blocks.length}    `
             );
           }
         }
@@ -332,8 +357,17 @@ export class EBSSnapshotMigrator {
       }
 
       return { skipped: false, bytesDownloaded };
+    } catch (error: any) {
+      console.error(`\n    ❌ ERROR during download: ${error.message}`);
+      // Error will be re-thrown after cleanup
+      throw error;
     } finally {
-      await fileHandle.close();
+      // Ensure file handle is always closed
+      try {
+        await fileHandle.close();
+      } catch (closeError) {
+        // Ignore close errors
+      }
     }
   }
 
@@ -373,34 +407,54 @@ export class EBSSnapshotMigrator {
     onBlockDownloaded: (blockIndex: number, bytes: number) => void
   ): Promise<void> {
     const BLOCK_SIZE = 512 * 1024;
+    const MAX_RETRIES = 5; // Increased retries
+    const BASE_RETRY_DELAY_MS = 2000; // Increased base delay
     let currentIndex = 0;
     const activeDownloads = new Set<Promise<void>>();
+    const failedBlocks: Array<{ block: Block; index: number; retries: number }> = [];
+    let rateLimitBackoff = 0; // Track rate limit backoff
+
+    console.log(`    📝 Starting download loop: ${blocks.length} blocks, concurrency: ${this.config.concurrency}`);
 
     // Download blocks with concurrency limit
-    while (currentIndex < blocks.length || activeDownloads.size > 0) {
-      // Start new downloads up to concurrency limit
-      while (
-        currentIndex < blocks.length &&
-        activeDownloads.size < this.config.concurrency
-      ) {
-        const block = blocks[currentIndex];
-        const blockIndex = currentIndex;
-        currentIndex++;
+    while (currentIndex < blocks.length || activeDownloads.size > 0 || failedBlocks.length > 0) {
+      // Retry failed blocks first
+      while (failedBlocks.length > 0 && activeDownloads.size < this.config.concurrency) {
+        const failed = failedBlocks.shift()!;
+        if (failed.retries >= MAX_RETRIES) {
+          throw new Error(
+            `Failed to download block ${failed.index} after ${MAX_RETRIES} retries`
+          );
+        }
 
-        const downloadPromise = this.downloadBlock(
+        // Exponential backoff for retries
+        const retryDelay = BASE_RETRY_DELAY_MS * Math.pow(2, failed.retries);
+        
+        const downloadPromise = this.downloadBlockWithRetry(
           snapshotId,
-          block,
-          blockIndex,
+          failed.block,
+          failed.index,
           fileHandle,
-          BLOCK_SIZE
+          BLOCK_SIZE,
+          failed.retries + 1,
+          retryDelay
         )
           .then(() => {
-            onBlockDownloaded(blockIndex + 1, BLOCK_SIZE);
+            onBlockDownloaded(failed.index + 1, BLOCK_SIZE);
+            rateLimitBackoff = 0; // Reset backoff on success
           })
           .catch((error) => {
-            throw new Error(
-              `Failed to download block ${blockIndex}: ${error.message}`
-            );
+            // Check if it's a rate limit error
+            const isRateLimit = error.message.includes("Rate limited") || 
+                                error.message.includes("Throttling") ||
+                                error.message.includes("ServiceQuotaExceeded");
+            
+            if (isRateLimit) {
+              rateLimitBackoff = Math.min(rateLimitBackoff + 1, 5); // Max 5x backoff
+            }
+            
+            // Re-add to failed blocks for retry
+            failedBlocks.push({ ...failed, retries: failed.retries + 1 });
           })
           .finally(() => {
             activeDownloads.delete(downloadPromise);
@@ -409,11 +463,107 @@ export class EBSSnapshotMigrator {
         activeDownloads.add(downloadPromise);
       }
 
-      // Wait for at least one download to complete
+      // Start new downloads up to concurrency limit (only if no failed blocks need retry)
+      while (
+        currentIndex < blocks.length &&
+        activeDownloads.size < this.config.concurrency &&
+        failedBlocks.length === 0
+      ) {
+        const block = blocks[currentIndex];
+        const blockIndex = currentIndex;
+        currentIndex++;
+
+        const downloadPromise = this.downloadBlockWithRetry(
+          snapshotId,
+          block,
+          blockIndex,
+          fileHandle,
+          BLOCK_SIZE,
+          0,
+          BASE_RETRY_DELAY_MS
+        )
+          .then(() => {
+            const blockCompleteTime = Date.now();
+            onBlockDownloaded(blockIndex + 1, BLOCK_SIZE);
+            rateLimitBackoff = 0; // Reset backoff on success
+            
+            // Log block start every 100 blocks in serial mode
+            if (this.config.concurrency === 1 && (blockIndex + 1) % 100 === 0) {
+              console.log(`    📥 Processing block ${blockIndex + 1}/${blocks.length}...`);
+            }
+          })
+          .catch((error) => {
+            // Check if it's a rate limit error
+            const isRateLimit = error.message.includes("Rate limited") || 
+                                error.message.includes("Throttling") ||
+                                error.message.includes("ServiceQuotaExceeded");
+            
+            if (isRateLimit) {
+              rateLimitBackoff = Math.min(rateLimitBackoff + 1, 5); // Max 5x backoff
+            }
+            
+            // Add to failed blocks for retry
+            failedBlocks.push({ block, index: blockIndex, retries: 0 });
+          })
+          .finally(() => {
+            activeDownloads.delete(downloadPromise);
+          });
+
+        activeDownloads.add(downloadPromise);
+      }
+
+      // Wait for downloads to complete
+      // In serial mode, wait for the single promise to fully complete
+      // In parallel mode, wait for at least one to complete
       if (activeDownloads.size > 0) {
-        await Promise.race(activeDownloads);
+        try {
+          if (this.config.concurrency === 1) {
+            // Serial mode: wait for the single active download to complete fully
+            await Promise.all(Array.from(activeDownloads));
+          } else {
+            // Parallel mode: wait for at least one to complete
+            await Promise.race(activeDownloads);
+          }
+        } catch (error) {
+          // Error already handled in individual promises
+        }
+      }
+      
+      // If we hit rate limits, add a delay before retrying failed blocks
+      if (rateLimitBackoff > 0 && activeDownloads.size === 0 && failedBlocks.length > 0) {
+        const backoffDelay = BASE_RETRY_DELAY_MS * Math.pow(2, rateLimitBackoff);
+        console.log(`    ⏸️  Rate limit backoff: waiting ${(backoffDelay/1000).toFixed(1)}s before retrying...`);
+        await new Promise(resolve => setTimeout(resolve, backoffDelay));
+        rateLimitBackoff = 0; // Reset after backoff
       }
     }
+    
+    console.log(`    ✅ Download loop completed`);
+    
+    if (failedBlocks.length > 0) {
+      throw new Error(`Failed to download ${failedBlocks.length} blocks after ${MAX_RETRIES} retries each`);
+    }
+  }
+
+  /**
+   * Downloads a single block with retry logic
+   */
+  private async downloadBlockWithRetry(
+    snapshotId: string,
+    block: Block,
+    blockIndex: number,
+    fileHandle: any,
+    blockSize: number,
+    retryCount: number,
+    retryDelayMs: number
+  ): Promise<void> {
+    // Add exponential backoff delay for retries
+    if (retryCount > 0) {
+      const delay = retryDelayMs * Math.pow(2, retryCount - 1);
+      await new Promise((resolve) => setTimeout(resolve, delay));
+    }
+
+    return this.downloadBlock(snapshotId, block, blockIndex, fileHandle, blockSize);
   }
 
   /**
@@ -426,28 +576,279 @@ export class EBSSnapshotMigrator {
     fileHandle: any,
     blockSize: number
   ): Promise<void> {
+    const blockStartTime = Date.now();
+    const REQUEST_TIMEOUT_MS = 60000; // 60 seconds - aggressive timeout for HTTP request
+    const STREAM_TIMEOUT_MS = 90000; // 90 seconds - timeout for stream reading
+    
+    // Create AbortController for request timeout
+    const abortController = new AbortController();
+    const requestTimeout = setTimeout(() => {
+      abortController.abort();
+    }, REQUEST_TIMEOUT_MS);
+    
     const command = new GetSnapshotBlockCommand({
       SnapshotId: snapshotId,
       BlockIndex: block.BlockIndex!,
       BlockToken: block.BlockToken!,
     });
 
-    const response = await this.ebsClient.send(command);
+    let response;
+    try {
+      // Send request with abort signal and explicit timeout
+      response = await Promise.race([
+        this.ebsClient.send(command, { abortSignal: abortController.signal }),
+        new Promise<never>((_, reject) => {
+          setTimeout(() => {
+            clearTimeout(requestTimeout);
+            reject(new Error(`Request timeout for block ${blockIndex} (exceeded ${REQUEST_TIMEOUT_MS}ms)`));
+          }, REQUEST_TIMEOUT_MS);
+        }),
+      ]);
+      clearTimeout(requestTimeout);
+    } catch (error: any) {
+      clearTimeout(requestTimeout);
+      
+      // Check if it's an abort/timeout error
+      if (error.name === "AbortError" || error.message.includes("timeout") || error.message.includes("aborted")) {
+        throw new Error(`Request timeout for block ${blockIndex} - AWS request took too long`);
+      }
+      
+      // Handle specific AWS errors
+      if (error.name === "Throttling" || error.name === "ServiceQuotaExceededException") {
+        throw new Error(`Rate limited: ${error.message}`);
+      }
+      if (error.name === "InvalidSnapshot.NotFound" || error.name === "InvalidSnapshot.InUse") {
+        throw new Error(`Snapshot not available: ${error.message}`);
+      }
+      throw error;
+    }
 
     if (!response.BlockData) {
       throw new Error(`No data returned for block ${blockIndex}`);
     }
 
-    // Convert the stream to a buffer
+    // Convert the stream to a buffer with aggressive timeout mechanism
+    // The timeout must fire even if no chunks arrive OR if stream stalls mid-block
     const chunks: Uint8Array[] = [];
-    for await (const chunk of response.BlockData as any) {
-      chunks.push(chunk);
+    const INITIAL_TIMEOUT_MS = 20000; // 20 seconds to receive first chunk (aggressive)
+    const STALL_TIMEOUT_MS = 15000; // 15 seconds max between chunks (aggressive)
+    const streamStartTime = Date.now();
+    let lastChunkTime = streamStartTime;
+    let chunkCount = 0;
+    let streamStalled = false;
+
+    // Create an aggressive stall detection promise that monitors for stalls
+    let stallChecker: NodeJS.Timeout | null = null;
+    const stallDetectionPromise = new Promise<never>((_, reject) => {
+      stallChecker = setInterval(() => {
+        const now = Date.now();
+        const totalElapsed = now - streamStartTime;
+        const timeSinceLastChunk = now - lastChunkTime;
+
+        // Check for mid-stream stall (no chunks received for too long) - most common issue
+        if (chunkCount > 0 && timeSinceLastChunk > STALL_TIMEOUT_MS) {
+          if (stallChecker) clearInterval(stallChecker);
+          streamStalled = true;
+          reject(new Error(`Stream stalled for block ${blockIndex} (no data for ${timeSinceLastChunk}ms after ${chunkCount} chunks)`));
+          return;
+        }
+
+        // Check for initial timeout (no chunks received at all)
+        if (chunkCount === 0 && totalElapsed > INITIAL_TIMEOUT_MS) {
+          if (stallChecker) clearInterval(stallChecker);
+          streamStalled = true;
+          reject(new Error(`Timeout downloading block ${blockIndex} (no data received after ${INITIAL_TIMEOUT_MS}ms)`));
+          return;
+        }
+
+        // Check for total timeout (safety net)
+        if (totalElapsed > STREAM_TIMEOUT_MS) {
+          if (stallChecker) clearInterval(stallChecker);
+          streamStalled = true;
+          reject(new Error(`Timeout downloading block ${blockIndex} (exceeded ${STREAM_TIMEOUT_MS}ms total)`));
+          return;
+        }
+      }, 2000); // Check every 2 seconds (more frequent checks)
+    });
+
+    // Create the stream reading promise with explicit error handling
+    const readStreamPromise = async (): Promise<void> => {
+      const stream = response.BlockData as any;
+      
+      try {
+        // Handle stream errors explicitly and add destroy capability
+        if (stream.on && typeof stream.on === 'function') {
+          // Stream-like object - attach error handler
+          stream.on('error', (err: Error) => {
+            if (stallChecker) clearInterval(stallChecker);
+            streamStalled = true;
+            // Try to destroy the stream if possible
+            if (typeof stream.destroy === 'function') {
+              stream.destroy();
+            }
+            throw new Error(`Stream error for block ${blockIndex}: ${err.message}`);
+          });
+        }
+        
+        for await (const chunk of stream) {
+          if (streamStalled) {
+            // Try to destroy the stream if we detected a stall
+            if (typeof stream.destroy === 'function') {
+              stream.destroy();
+            }
+            break; // Stop reading if we've detected a stall
+          }
+
+          const now = Date.now();
+          chunkCount++;
+          lastChunkTime = now;
+          
+          chunks.push(chunk);
+        }
+        
+        // Clean up stall checker on successful completion
+        if (stallChecker) clearInterval(stallChecker);
+        
+        // Log stream completion
+        if (chunkCount === 0) {
+          console.warn(`    ⚠️  Block ${blockIndex} stream completed but received 0 chunks`);
+        }
+      } catch (error: any) {
+        if (stallChecker) clearInterval(stallChecker);
+        streamStalled = true;
+        
+        // Try to destroy the stream on error
+        if (typeof stream.destroy === 'function') {
+          stream.destroy();
+        }
+        
+        // Re-throw stream errors with context
+        if (error.message.includes("Timeout") || error.message.includes("stalled")) {
+          throw error;
+        }
+        throw new Error(`Stream error for block ${blockIndex}: ${error.message} (received ${chunkCount} chunks)`);
+      }
+    };
+
+    // Race the stream reading against the stall detection
+    // This ensures timeout fires even if no chunks arrive OR if stream stalls mid-block
+    try {
+      await Promise.race([readStreamPromise(), stallDetectionPromise]);
+    } catch (error: any) {
+      if (stallChecker) clearInterval(stallChecker);
+      streamStalled = true;
+      
+      // Try to destroy the stream if it exists
+      if (response.BlockData && typeof (response.BlockData as any).destroy === 'function') {
+        (response.BlockData as any).destroy();
+      }
+      
+      if (error.message.includes("Timeout") || error.message.includes("stalled")) {
+        throw error;
+      }
+      throw new Error(`Stream error for block ${blockIndex}: ${error.message}`);
     }
+
     const buffer = Buffer.concat(chunks);
+
+    // Verify block size matches expected size
+    if (buffer.length !== blockSize && buffer.length > 0) {
+      // Some blocks may be smaller (last block), but should not be larger
+      if (buffer.length > blockSize) {
+        throw new Error(`Block ${blockIndex} size mismatch: expected ${blockSize}, got ${buffer.length}`);
+      }
+    }
 
     // Write block at the correct offset (blocks must be written in order)
     const offset = block.BlockIndex! * blockSize;
-    await fileHandle.write(buffer, 0, buffer.length, offset);
+    try {
+      await fileHandle.write(buffer, 0, buffer.length, offset);
+    } catch (error: any) {
+      throw new Error(`Failed to write block ${blockIndex} to disk: ${error.message}`);
+    }
+
+  }
+
+  /**
+   * Verifies that a downloaded snapshot file exists and matches expected size
+   */
+  private verifySnapshotFile(snapshotId: string, expectedSizeGB: number): boolean {
+    const outputPath = join(this.config.destinationPath, `${snapshotId}.img`);
+    
+    if (!existsSync(outputPath)) {
+      return false;
+    }
+    
+    try {
+      const stats = statSync(outputPath);
+      const fileSizeGB = stats.size / (1024 * 1024 * 1024);
+      // Allow 1% tolerance for size differences (last block may be smaller)
+      const tolerance = expectedSizeGB * 0.01;
+      return fileSizeGB >= (expectedSizeGB - tolerance);
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Deletes snapshots from AWS after successful download
+   * Only deletes snapshots that have been successfully downloaded and verified
+   */
+  async deleteSnapshots(
+    snapshotIds: string[],
+    snapshotMap: Map<string, { sizeGB: number; description?: string }>
+  ): Promise<{ deleted: string[]; failed: Array<{ snapshotId: string; error: string }> }> {
+    const result = {
+      deleted: [] as string[],
+      failed: [] as Array<{ snapshotId: string; error: string }>,
+    };
+
+    for (const snapshotId of snapshotIds) {
+      const snapshotInfo = snapshotMap.get(snapshotId);
+      if (!snapshotInfo) {
+        result.failed.push({
+          snapshotId,
+          error: "Snapshot info not found",
+        });
+        continue;
+      }
+
+      // Verify file exists and size matches before deletion
+      if (!this.verifySnapshotFile(snapshotId, snapshotInfo.sizeGB)) {
+        result.failed.push({
+          snapshotId,
+          error: "File verification failed - file missing or size mismatch",
+        });
+        continue;
+      }
+
+      try {
+        const command = new DeleteSnapshotCommand({
+          SnapshotId: snapshotId,
+        });
+
+        await this.ec2Client.send(command);
+        result.deleted.push(snapshotId);
+        console.log(`    ✅ Deleted snapshot ${snapshotId}`);
+      } catch (error: any) {
+        // Handle specific AWS errors
+        let errorMessage = error.message;
+        
+        if (error.name === "InvalidSnapshot.InUse") {
+          errorMessage = "Snapshot is in use (may be attached to an AMI)";
+        } else if (error.name === "InvalidSnapshot.NotFound") {
+          errorMessage = "Snapshot not found (may have been deleted already)";
+        }
+        
+        result.failed.push({
+          snapshotId,
+          error: errorMessage,
+        });
+        console.error(`    ❌ Failed to delete snapshot ${snapshotId}: ${errorMessage}`);
+      }
+    }
+
+    return result;
   }
 
   /**
