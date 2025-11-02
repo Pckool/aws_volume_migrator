@@ -1,0 +1,201 @@
+#!/usr/bin/env bun
+
+/**
+ * EBS Snapshot Migration Script (Command-Line Mode)
+ * 
+ * Downloads EBS snapshots to local storage using environment variables.
+ */
+
+import { EBSSnapshotMigrator, type ProgressInfo } from "./lib/migrator";
+
+async function migrateSnapshots(): Promise<void> {
+  console.log(`
+╔════════════════════════════════════════════════════════╗
+║        AWS EBS SNAPSHOT MIGRATION SCRIPT               ║
+╚════════════════════════════════════════════════════════╝
+`);
+
+  // Get configuration from environment variables
+  const region = process.env.AWS_REGION || process.env.AWS_DEFAULT_REGION;
+  const destinationPath = process.env.DESTINATION_PATH;
+  const concurrency = parseInt(process.env.CONCURRENCY || "5", 10);
+  const skipExisting = process.env.SKIP_EXISTING !== "false";
+
+  // Validate required configuration
+  if (!region) {
+    console.error("❌ Error: AWS_REGION or AWS_DEFAULT_REGION not set\n");
+    console.error("Please set your AWS region:");
+    console.error("  export AWS_REGION='us-east-1'\n");
+    process.exit(1);
+  }
+
+  if (!destinationPath) {
+    console.error("❌ Error: DESTINATION_PATH not set\n");
+    console.error("Please set your destination path:");
+    console.error("  export DESTINATION_PATH='/Volumes/MyExternalDrive'\n");
+    process.exit(1);
+  }
+
+  // Parse snapshot IDs if provided
+  const snapshotIds = process.env.SNAPSHOT_IDS
+    ? process.env.SNAPSHOT_IDS.split(",").map((id) => id.trim())
+    : [];
+
+  // Parse tag filters
+  const tags: Record<string, string> = {};
+  Object.entries(process.env).forEach(([key, value]) => {
+    if (key.startsWith("TAG_") && value) {
+      const tagKey = key.substring(4);
+      tags[tagKey] = value;
+    }
+  });
+
+  // Display configuration
+  console.log("Configuration:");
+  console.log(`  Region: ${region}`);
+  console.log(`  Destination: ${destinationPath}`);
+  console.log(`  Block concurrency: ${concurrency}`);
+  console.log(`  Skip existing: ${skipExisting}`);
+
+  if (snapshotIds.length > 0) {
+    console.log(`  Snapshot IDs: ${snapshotIds.join(", ")}`);
+  }
+
+  if (Object.keys(tags).length > 0) {
+    console.log(`  Tag filters:`);
+    Object.entries(tags).forEach(([key, value]) => {
+      console.log(`    ${key}=${value}`);
+    });
+  }
+
+  console.log("");
+
+  try {
+    // Create migrator instance
+    const migrator = new EBSSnapshotMigrator({
+      region,
+      destinationPath,
+      concurrency,
+      skipExisting,
+      snapshotIds,
+      tags,
+    });
+
+    // First, list snapshots to show what will be downloaded
+    console.log("📋 Listing EBS snapshots...");
+    const snapshots = await migrator.listSnapshots();
+
+    if (snapshots.length === 0) {
+      console.log("\n⚠️  No snapshots found matching your criteria.\n");
+      console.log("💡 Tips:");
+      console.log("  - Check your AWS region");
+      console.log("  - Verify snapshot IDs if provided");
+      console.log("  - Check tag filters if used");
+      console.log("  - Run 'bun run list' to see all snapshots\n");
+      process.exit(0);
+    }
+
+    console.log(`✅ Found ${snapshots.length} snapshot(s)`);
+
+    // Calculate total size
+    const totalSizeGB = snapshots.reduce((sum, s) => sum + (s.VolumeSize || 0), 0);
+    console.log(`📦 Total estimated size: ${totalSizeGB.toFixed(2)} GB\n`);
+
+    // Display snapshots
+    snapshots.forEach((snapshot, index) => {
+      console.log(`  ${index + 1}. ${snapshot.SnapshotId} - ${snapshot.Description || "No description"} (${snapshot.VolumeSize} GB)`);
+    });
+
+    console.log("");
+
+    // Start migration
+    console.log(`🚀 Starting migration of ${snapshots.length} snapshot(s)...`);
+    console.log(`   Destination: ${destinationPath}\n`);
+
+    const startTime = Date.now();
+    let lastProgressTime = Date.now();
+
+    const result = await migrator.migrate((progress: ProgressInfo) => {
+      // Update progress periodically (avoid too frequent updates)
+      const now = Date.now();
+      if (now - lastProgressTime < 1000) return;
+      lastProgressTime = now;
+
+      const percentage = ((progress.snapshotIndex / progress.totalSnapshots) * 100).toFixed(1);
+      const downloadedGB = (progress.bytesDownloaded / 1024 / 1024 / 1024).toFixed(2);
+      const totalGB = (progress.totalBytes / 1024 / 1024 / 1024).toFixed(2);
+      const speed = progress.speedMBps.toFixed(2);
+
+      process.stdout.write(
+        `\r📊 Overall Progress: ${percentage}% | Current: ${progress.currentBlock}/${progress.totalBlocks} blocks | Speed: ${speed} MB/s    `
+      );
+    });
+
+    // Clear progress line
+    console.log("\n");
+
+    // Display results
+    console.log("═".repeat(60));
+    console.log("╔════════════════════════════════════════════════════════╗");
+    console.log("║         EBS SNAPSHOT MIGRATION COMPLETE                ║");
+    console.log("╚════════════════════════════════════════════════════════╝");
+    console.log(`✅ Successfully downloaded: ${result.snapshotsDownloaded}`);
+    console.log(`⏭️  Skipped (already exist): ${result.snapshotsSkipped}`);
+    console.log(`❌ Failed: ${result.snapshotsFailed}`);
+    console.log(`📦 Total data transferred: ${(result.totalBytes / 1024 / 1024 / 1024).toFixed(2)} GB`);
+    console.log(`⏱️  Total time: ${formatDuration(result.durationSeconds)}`);
+    
+    if (result.totalBytes > 0 && result.durationSeconds > 0) {
+      const avgSpeed = result.totalBytes / 1024 / 1024 / result.durationSeconds;
+      console.log(`⚡ Average speed: ${avgSpeed.toFixed(2)} MB/s`);
+    }
+    
+    console.log("═".repeat(60));
+
+    if (result.failedSnapshots.length > 0) {
+      console.log("\n❌ Failed snapshots:");
+      result.failedSnapshots.forEach(({ snapshotId, error }) => {
+        console.log(`   - ${snapshotId}: ${error}`);
+      });
+      console.log("");
+    }
+
+    if (!result.success) {
+      console.log("\n⚠️  Migration completed with errors. See above for details.\n");
+      process.exit(1);
+    }
+
+    console.log("\n✨ Migration completed successfully!\n");
+    console.log(`📁 Snapshots saved to: ${destinationPath}\n`);
+
+  } catch (error: any) {
+    console.error("\n❌ Migration failed:", error.message);
+    console.error("\n💡 Troubleshooting:");
+    console.error("  - Check your AWS credentials");
+    console.error("  - Verify IAM permissions (ebs:*, ec2:DescribeSnapshots)");
+    console.error("  - Ensure destination path is writable");
+    console.error("  - Check network connectivity\n");
+    process.exit(1);
+  }
+}
+
+function formatDuration(seconds: number): string {
+  const hours = Math.floor(seconds / 3600);
+  const minutes = Math.floor((seconds % 3600) / 60);
+  const secs = Math.floor(seconds % 60);
+
+  if (hours > 0) {
+    return `${hours}h ${minutes}m ${secs}s`;
+  } else if (minutes > 0) {
+    return `${minutes}m ${secs}s`;
+  } else {
+    return `${secs}s`;
+  }
+}
+
+// Run the migration
+migrateSnapshots().catch((error) => {
+  console.error("\n💥 Fatal error:", error);
+  process.exit(1);
+});
+

@@ -1,0 +1,24 @@
+{
+  "name": "ebs-snapshot-migration",
+  "version": "1.0.0",
+  "description": "AWS EBS snapshot to local storage migration script using Bun",
+  "type": "module",
+  "scripts": {
+    "start": "bun run migrate-interactive.ts",
+    "check": "bun run check-setup.ts",
+    "list": "bun run list-snapshots.ts",
+    "migrate": "bun run migrate-ebs-snapshots.ts",
+    "dev": "bun run --watch migrate-ebs-snapshots.ts"
+  },
+  "dependencies": {
+    "@aws-sdk/client-ebs": "^3.0.0",
+    "@aws-sdk/client-ec2": "^3.0.0",
+    "@clack/prompts": "^0.11.0"
+  },
+  "devDependencies": {
+    "@types/bun": "latest"
+  },
+  "peerDependencies": {
+    "typescript": "^5.0.0"
+  }
+}
